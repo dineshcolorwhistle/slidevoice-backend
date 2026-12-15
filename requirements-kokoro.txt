@@ -1,0 +1,4 @@
+# Optional zero-cost CPU TTS engine (install only if ENABLE_KOKORO=true)
+kokoro-onnx>=0.4.0
+soundfile>=0.12.1
+numpy>=1.26.0

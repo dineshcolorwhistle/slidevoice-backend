@@ -1,0 +1,10 @@
+# Alternative zero-config HTTPS reverse proxy using Caddy on Hostinger VPS
+api.yourdomain.com {
+    encode gzip
+    request_body {
+        max_size 25MB
+    }
+    reverse_proxy 127.0.0.1:8787 {
+        flush_interval -1
+    }
+}

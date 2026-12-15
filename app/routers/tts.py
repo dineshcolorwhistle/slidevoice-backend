@@ -1,0 +1,179 @@
+"""Text-to-Speech synthesis router (OpenAI Audio, Kokoro CPU, and cloned voices)."""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+
+from app.config import Settings, get_settings
+from app.deps import consume_credits_or_402, get_current_user
+from app.models.schemas import AuthenticatedUser, SpeakRequest
+from app.services.cache_service import CacheService, build_audio_cache_key, get_cache_service
+from app.services.cloning_service import CloningError, CloningService, get_cloning_service
+from app.services.kokoro_service import KokoroService, get_kokoro_service
+from app.services.openai_service import (
+    OpenAIService,
+    get_openai_service,
+    resolve_openai_voice_name,
+)
+from app.services.storage_service import StorageBackend, get_storage_backend
+
+router = APIRouter(prefix="/api/tts", tags=["tts"])
+
+
+@router.post("/speak")
+async def speak_text(
+    payload: SpeakRequest,
+    user: AuthenticatedUser = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
+    storage: StorageBackend = Depends(get_storage_backend),
+    cache: CacheService = Depends(get_cache_service),
+    openai_svc: OpenAIService = Depends(get_openai_service),
+    kokoro: KokoroService = Depends(get_kokoro_service),
+    cloning: CloningService = Depends(get_cloning_service),
+) -> Response:
+    """Synthesize spoken audio bytes for a preset or user-cloned voice."""
+    text = payload.text.strip()
+    if not text:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Text must not be empty.",
+        )
+
+    voice_id = payload.voiceId.strip()
+    openai_voice = resolve_openai_voice_name(voice_id)
+
+    # 1. Kokoro free CPU voice
+    if voice_id.startswith("kokoro:"):
+        cache_key = build_audio_cache_key(text, voice_id, "kokoro-82m", "kokoro")
+        cached = cache.get_audio(cache_key)
+        if cached:
+            audio_bytes, mime_type = cached
+            storage.log_usage(
+                user_id=user.id,
+                action="tts_speak",
+                provider="kokoro",
+                units=len(text),
+                cached=True,
+            )
+            return Response(content=audio_bytes, media_type=mime_type, headers={"X-Cache": "HIT"})
+
+        try:
+            audio_bytes, mime_type = await kokoro.synthesize_speech(
+                text=text,
+                voice_id=voice_id,
+                speed=payload.speed,
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Kokoro TTS error: {exc}",
+            ) from exc
+
+        cache.set_audio(cache_key, audio_bytes, mime_type, provider="kokoro")
+        storage.log_usage(
+            user_id=user.id,
+            action="tts_speak",
+            provider="kokoro",
+            units=len(text),
+            cached=False,
+        )
+        return Response(content=audio_bytes, media_type=mime_type, headers={"X-Cache": "MISS"})
+
+    # 2. OpenAI preset voice
+    if openai_voice is not None:
+        if not settings.openai_configured:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="OPENAI_API_KEY is not configured on the backend.",
+            )
+
+        cache_key = build_audio_cache_key(
+            text,
+            f"openai:{openai_voice}",
+            settings.openai_audio_model,
+            "openai",
+        )
+        cached = cache.get_audio(cache_key)
+        if cached:
+            audio_bytes, mime_type = cached
+            storage.log_usage(
+                user_id=user.id,
+                action="tts_speak",
+                provider="openai",
+                units=len(text),
+                cached=True,
+            )
+            return Response(content=audio_bytes, media_type=mime_type, headers={"X-Cache": "HIT"})
+
+        consume_credits_or_402(storage=storage, user=user, cost=1)
+
+        try:
+            audio_bytes, mime_type = await openai_svc.synthesize_speech(
+                text=text,
+                voice_name=openai_voice,
+                speed=payload.speed,
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"OpenAI audio synthesis failed: {exc}",
+            ) from exc
+
+        cache.set_audio(cache_key, audio_bytes, mime_type, provider="openai")
+        storage.log_usage(
+            user_id=user.id,
+            action="tts_speak",
+            provider="openai",
+            units=len(text),
+            cached=False,
+        )
+        return Response(content=audio_bytes, media_type=mime_type, headers={"X-Cache": "MISS"})
+
+    # 3. User-cloned voice profile
+    voice_record = storage.get_voice(user.id, voice_id)
+    if not voice_record:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Voice '{voice_id}' was not found for this account.",
+        )
+
+    provider_name = str(voice_record.get("provider") or settings.cloning_provider)
+    cache_key = build_audio_cache_key(text, str(voice_record["id"]), provider_name, "cloned")
+    cached = cache.get_audio(cache_key)
+    if cached:
+        audio_bytes, mime_type = cached
+        storage.log_usage(
+            user_id=user.id,
+            action="tts_speak",
+            provider=provider_name,
+            units=len(text),
+            cached=True,
+        )
+        return Response(content=audio_bytes, media_type=mime_type, headers={"X-Cache": "HIT"})
+
+    consume_credits_or_402(storage=storage, user=user, cost=2)
+
+    ref_bytes: bytes | None = None
+    storage_path = voice_record.get("storage_path")
+    if storage_path:
+        ref_bytes = storage.get_voice_audio_bytes(str(storage_path))
+
+    try:
+        audio_bytes, mime_type = await cloning.synthesize_speech(
+            text=text,
+            voice_record=voice_record,
+            reference_audio_bytes=ref_bytes,
+            speed=payload.speed,
+        )
+    except CloningError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    cache.set_audio(cache_key, audio_bytes, mime_type, provider=provider_name)
+    storage.log_usage(
+        user_id=user.id,
+        action="tts_speak",
+        provider=provider_name,
+        units=len(text),
+        cached=False,
+    )
+    return Response(content=audio_bytes, media_type=mime_type, headers={"X-Cache": "MISS"})
