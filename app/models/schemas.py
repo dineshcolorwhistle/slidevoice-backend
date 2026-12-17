@@ -116,3 +116,4 @@ class UserStatusResponse(BaseModel):
     authRequired: bool
     storageBackend: str
     cloningProvider: str
+    cloningConfigured: bool = False

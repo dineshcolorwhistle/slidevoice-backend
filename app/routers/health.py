@@ -29,6 +29,7 @@ async def health_check(
         "openaiConfigured": settings.openai_configured,
         "kokoroAvailable": kokoro.is_available(),
         "cloningProvider": settings.cloning_provider,
+        "cloningConfigured": settings.cloning_configured,
     }
 
 
@@ -50,4 +51,5 @@ async def get_my_status(
         authRequired=settings.auth_required,
         storageBackend=settings.effective_storage_backend,
         cloningProvider=settings.cloning_provider,
+        cloningConfigured=settings.cloning_configured,
     )

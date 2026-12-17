@@ -113,6 +113,23 @@ class Settings(BaseSettings):
         return bool(self.openai_api_key.strip())
 
     @property
+    def cloning_configured(self) -> bool:
+        provider = self.cloning_provider
+        if provider == "local_only":
+            return True
+        if provider == "colab_qwen3":
+            return bool(self.cloning_server_url.strip())
+        if provider == "fish_audio":
+            return bool(self.fish_audio_api_key.strip())
+        if provider == "fal_ai":
+            return bool(self.fal_key.strip())
+        if provider == "cartesia":
+            return bool(self.cartesia_api_key.strip())
+        if provider == "elevenlabs":
+            return bool(self.elevenlabs_api_key.strip())
+        return False
+
+    @property
     def data_path(self) -> Path:
         return Path(self.local_data_dir)
 

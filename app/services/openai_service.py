@@ -57,26 +57,32 @@ class OpenAIService:
         return self._client
 
     async def generate_narration_script(self, req: NarrateScriptRequest) -> str:
+        is_ocr = (req.mode or "").strip().lower() == "verbatim-ocr"
         prompt_text = build_narration_prompt(req)
         content: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
 
-        if req.includeImages and req.imageDataUrl:
+        if (is_ocr or req.includeImages) and req.imageDataUrl:
             content.append(
                 {
                     "type": "image_url",
-                    "image_url": {"url": req.imageDataUrl, "detail": "auto"},
+                    "image_url": {
+                        "url": req.imageDataUrl,
+                        "detail": "high" if is_ocr else "auto",
+                    },
                 }
             )
 
         completion = await self.client.chat.completions.create(
             model=self.settings.openai_vision_model,
-            temperature=0.3,
+            temperature=0.0 if is_ocr else 0.3,
             messages=[{"role": "user", "content": content}],  # type: ignore[arg-type]
         )
-        script = (completion.choices[0].message.content or "").strip()
-        if not script:
+        raw = (completion.choices[0].message.content or "").strip()
+        if is_ocr:
+            return "" if raw in {'""', "''"} else raw
+        if not raw:
             raise RuntimeError("OpenAI Vision returned an empty narration script.")
-        return script
+        return raw
 
     async def synthesize_speech(
         self,

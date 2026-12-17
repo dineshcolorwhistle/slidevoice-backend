@@ -97,8 +97,8 @@ uvicorn app.main:app --host 0.0.0.0 --port 8787 --reload
 
 Verify in Chrome Extension (`d:\Projects\chrome_extension`):
 1. Open the SlideVoice Side Panel → **⚙ Settings**.
-2. Confirm **Backend API URL** is `http://localhost:8787`.
-3. Switch **Voice & AI Mode** to **Hostinger Backend** and test narration + **Train My Voice**.
+2. Confirm **Backend API URL** is `http://localhost:8787` and click **Connect & Sync**.
+3. Switch **Narrator Mode** to **SlideVoice Backend** and test sentence-by-sentence playback + **Train My Voice**.
 
 ---
 

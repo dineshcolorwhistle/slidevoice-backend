@@ -220,3 +220,162 @@ def test_rate_limit_enforced(tmp_path: Path) -> None:
         assert client.get("/api/voices").status_code == 200
         assert client.get("/api/voices").status_code == 200
         assert client.get("/api/voices").status_code == 429
+
+
+def test_verbatim_ocr_mode_and_empty_slide(tmp_path: Path) -> None:
+    from app.models.schemas import NarrateScriptRequest
+    from app.services.prompts import build_narration_prompt
+
+    ocr_req = NarrateScriptRequest(
+        pageType="google-slides",
+        mode="verbatim-ocr",
+        title="Canvas Slide",
+        slideIndex=1,
+        imageDataUrl="data:image/jpeg;base64,/9j/4AAQSkZJRg==",
+        includeImages=True,
+    )
+    prompt = build_narration_prompt(ocr_req)
+    assert "Transcribe ONLY the text visibly displayed" in prompt
+
+    app, _settings, _storage, _cache, openai_svc, _cloning = build_test_app(
+        tmp_path,
+        openai_api_key="sk-test-fake",
+    )
+    openai_svc.generate_narration_script = AsyncMock(return_value="")
+
+    with TestClient(app) as client:
+        res = client.post("/api/narrate/script", json=ocr_req.model_dump())
+        assert res.status_code == 200
+        assert res.json()["script"] == ""
+        assert res.json()["provider"] == "openai"
+
+
+def test_fish_audio_health_status_and_speed_cache(tmp_path: Path) -> None:
+    app, _settings, _storage, _cache, _openai, cloning_svc = build_test_app(
+        tmp_path,
+        cloning_provider="fish_audio",
+        fish_audio_api_key="fish-test-key",
+    )
+    cloning_svc.register_voice = AsyncMock(return_value=("fish_model_abc", "fish_audio"))
+    cloning_svc.synthesize_speech = AsyncMock(return_value=(b"ID3-fish-mp3", "audio/mpeg"))
+
+    valid_wav = make_wav_bytes(duration_sec=4.0)
+    with TestClient(app) as client:
+        health = client.get("/api/health").json()
+        assert health["cloningProvider"] == "fish_audio"
+        assert health["cloningConfigured"] is True
+
+        me = client.get("/api/me").json()
+        assert me["cloningConfigured"] is True
+
+        cloned = client.post(
+            "/api/voices/clone",
+            data={"name": "Client Voice", "consentConfirmed": "true", "consentText": "I consent."},
+            files={"audio": ("client.wav", valid_wav, "audio/wav")},
+        )
+        assert cloned.status_code == 200
+        voice_id = cloned.json()["voiceId"]
+        assert cloned.json()["provider"] == "fish_audio"
+
+        s1 = client.post(
+            "/api/tts/speak",
+            json={"text": "Sentence one.", "voiceId": voice_id, "speed": 1.0},
+        )
+        assert s1.status_code == 200
+        assert s1.headers.get("x-cache") == "MISS"
+        assert s1.headers.get("x-speed-applied") == "true"
+
+        s2 = client.post(
+            "/api/tts/speak",
+            json={"text": "Sentence one.", "voiceId": voice_id, "speed": 1.25},
+        )
+        assert s2.status_code == 200
+        assert s2.headers.get("x-cache") == "MISS"
+        assert s2.headers.get("x-speed-applied") == "true"
+
+        s3 = client.post(
+            "/api/tts/speak",
+            json={"text": "Sentence one.", "voiceId": voice_id, "speed": 1.25},
+        )
+        assert s3.status_code == 200
+        assert s3.headers.get("x-cache") == "HIT"
+        assert s3.headers.get("x-speed-applied") == "true"
+
+    assert cloning_svc.synthesize_speech.await_count == 2
+
+
+def test_fish_audio_adapter_payloads(monkeypatch, tmp_path: Path) -> None:
+    import asyncio
+    from unittest.mock import MagicMock
+    from app.config import Settings
+    from app.services.cloning_service import CloningService
+
+    captured: list[dict[str, object]] = []
+
+    class FakeResponse:
+        def __init__(self, status_code: int = 200, json_data=None, content: bytes = b"") -> None:
+            self.status_code = status_code
+            self._json_data = json_data
+            self.content = content
+            self.text = ""
+
+        def json(self):
+            return self._json_data
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, **kwargs):
+            captured.append({"url": url, **kwargs})
+            if url.endswith("/model"):
+                return FakeResponse(200, json_data={"_id": "fish_ref_999"})
+            return FakeResponse(200, content=b"ID3-fish-mp3")
+
+    monkeypatch.setattr("app.services.cloning_service.httpx.AsyncClient", FakeAsyncClient)
+
+    settings = Settings(
+        local_data_dir=str(tmp_path),
+        cloning_provider="fish_audio",
+        fish_audio_api_key="fish-secret-key",
+        fish_audio_model="s2-pro",
+    )
+    svc = CloningService(settings)
+    wav_bytes = make_wav_bytes(duration_sec=4.0)
+
+    remote_id, provider = asyncio.run(
+        svc.register_voice(
+            local_voice_id="vc_local",
+            name="Client Voice",
+            consent_confirmed=True,
+            consent_text="I consent.",
+            audio_bytes=wav_bytes,
+            filename="client.wav",
+        )
+    )
+    assert remote_id == "fish_ref_999"
+    assert provider == "fish_audio"
+    assert captured[0]["url"] == "https://api.fish.audio/model"
+    assert captured[0]["data"]["train_mode"] == "fast"
+    assert captured[0]["files"]["voices"][0] == "client.wav"
+
+    audio_bytes, mime = asyncio.run(
+        svc.synthesize_speech(
+            text="Next sentence please.",
+            voice_record={"id": "vc_local", "provider": "fish_audio", "remote_voice_id": remote_id},
+            reference_audio_bytes=None,
+            speed=1.25,
+        )
+    )
+    assert audio_bytes == b"ID3-fish-mp3"
+    assert mime == "audio/mpeg"
+    assert captured[1]["url"] == "https://api.fish.audio/v1/tts"
+    assert captured[1]["headers"]["model"] == "s2-pro"
+    assert captured[1]["json"]["reference_id"] == "fish_ref_999"
+    assert captured[1]["json"]["prosody"] == {"speed": 1.25}

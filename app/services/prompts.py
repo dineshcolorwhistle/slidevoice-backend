@@ -86,7 +86,24 @@ def build_webpage_narration_prompt(req: NarrateScriptRequest) -> str:
     )
 
 
+def build_verbatim_ocr_prompt() -> str:
+    """Strict verbatim transcription prompt for canvas/image slides without DOM text."""
+    return "\n".join(
+        [
+            "Transcribe ONLY the text visibly displayed inside this slide image, exactly as written, in natural reading order.",
+            "Strict rules:",
+            "- Output plain text lines only.",
+            "- Do NOT add introductions, explanations, summaries, commentary, or slide numbers.",
+            "- Do NOT describe charts, icons, photos, shapes, or layout.",
+            "- Ignore any surrounding editor chrome if visible.",
+            "- If no readable text appears in the slide, return an empty response.",
+        ]
+    )
+
+
 def build_narration_prompt(req: NarrateScriptRequest) -> str:
+    if (req.mode or "").strip().lower() == "verbatim-ocr":
+        return build_verbatim_ocr_prompt()
     if req.pageType == "google-slides":
         return build_slide_narration_prompt(req)
     return build_webpage_narration_prompt(req)
@@ -94,6 +111,9 @@ def build_narration_prompt(req: NarrateScriptRequest) -> str:
 
 def build_fallback_text_script(req: NarrateScriptRequest) -> str:
     """Deterministic text fallback when Vision LLM is unavailable in local POC."""
+    if (req.mode or "").strip().lower() == "verbatim-ocr":
+        return (req.slideText or req.text or "").strip()
+
     if req.pageType == "google-slides":
         parts = []
         if req.slideText.strip():

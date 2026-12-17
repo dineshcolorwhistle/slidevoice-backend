@@ -11,6 +11,7 @@ from app.services.cache_service import CacheService, build_audio_cache_key, get_
 from app.services.cloning_service import CloningError, CloningService, get_cloning_service
 from app.services.kokoro_service import KokoroService, get_kokoro_service
 from app.services.openai_service import (
+    LEGACY_SPEECH_MODELS,
     OpenAIService,
     get_openai_service,
     resolve_openai_voice_name,
@@ -44,7 +45,13 @@ async def speak_text(
 
     # 1. Kokoro free CPU voice
     if voice_id.startswith("kokoro:"):
-        cache_key = build_audio_cache_key(text, voice_id, "kokoro-82m", "kokoro")
+        cache_key = build_audio_cache_key(
+            text,
+            voice_id,
+            "kokoro-82m",
+            "kokoro",
+            speed=payload.speed,
+        )
         cached = cache.get_audio(cache_key)
         if cached:
             audio_bytes, mime_type = cached
@@ -55,7 +62,11 @@ async def speak_text(
                 units=len(text),
                 cached=True,
             )
-            return Response(content=audio_bytes, media_type=mime_type, headers={"X-Cache": "HIT"})
+            return Response(
+                content=audio_bytes,
+                media_type=mime_type,
+                headers={"X-Cache": "HIT", "X-Speed-Applied": "true"},
+            )
 
         try:
             audio_bytes, mime_type = await kokoro.synthesize_speech(
@@ -77,7 +88,11 @@ async def speak_text(
             units=len(text),
             cached=False,
         )
-        return Response(content=audio_bytes, media_type=mime_type, headers={"X-Cache": "MISS"})
+        return Response(
+            content=audio_bytes,
+            media_type=mime_type,
+            headers={"X-Cache": "MISS", "X-Speed-Applied": "true"},
+        )
 
     # 2. OpenAI preset voice
     if openai_voice is not None:
@@ -87,11 +102,14 @@ async def speak_text(
                 detail="OPENAI_API_KEY is not configured on the backend.",
             )
 
+        openai_model = settings.openai_audio_model or "gpt-audio-mini"
+        speed_applied = "true" if openai_model in LEGACY_SPEECH_MODELS else "false"
         cache_key = build_audio_cache_key(
             text,
             f"openai:{openai_voice}",
-            settings.openai_audio_model,
+            openai_model,
             "openai",
+            speed=payload.speed if speed_applied == "true" else 1.0,
         )
         cached = cache.get_audio(cache_key)
         if cached:
@@ -103,7 +121,11 @@ async def speak_text(
                 units=len(text),
                 cached=True,
             )
-            return Response(content=audio_bytes, media_type=mime_type, headers={"X-Cache": "HIT"})
+            return Response(
+                content=audio_bytes,
+                media_type=mime_type,
+                headers={"X-Cache": "HIT", "X-Speed-Applied": speed_applied},
+            )
 
         consume_credits_or_402(storage=storage, user=user, cost=1)
 
@@ -127,7 +149,11 @@ async def speak_text(
             units=len(text),
             cached=False,
         )
-        return Response(content=audio_bytes, media_type=mime_type, headers={"X-Cache": "MISS"})
+        return Response(
+            content=audio_bytes,
+            media_type=mime_type,
+            headers={"X-Cache": "MISS", "X-Speed-Applied": speed_applied},
+        )
 
     # 3. User-cloned voice profile
     voice_record = storage.get_voice(user.id, voice_id)
@@ -138,7 +164,14 @@ async def speak_text(
         )
 
     provider_name = str(voice_record.get("provider") or settings.cloning_provider)
-    cache_key = build_audio_cache_key(text, str(voice_record["id"]), provider_name, "cloned")
+    cloned_speed_applied = "true" if provider_name == "fish_audio" else "false"
+    cache_key = build_audio_cache_key(
+        text,
+        str(voice_record["id"]),
+        provider_name,
+        "cloned",
+        speed=payload.speed if cloned_speed_applied == "true" else 1.0,
+    )
     cached = cache.get_audio(cache_key)
     if cached:
         audio_bytes, mime_type = cached
@@ -149,7 +182,11 @@ async def speak_text(
             units=len(text),
             cached=True,
         )
-        return Response(content=audio_bytes, media_type=mime_type, headers={"X-Cache": "HIT"})
+        return Response(
+            content=audio_bytes,
+            media_type=mime_type,
+            headers={"X-Cache": "HIT", "X-Speed-Applied": cloned_speed_applied},
+        )
 
     consume_credits_or_402(storage=storage, user=user, cost=2)
 
@@ -176,4 +213,8 @@ async def speak_text(
         units=len(text),
         cached=False,
     )
-    return Response(content=audio_bytes, media_type=mime_type, headers={"X-Cache": "MISS"})
+    return Response(
+        content=audio_bytes,
+        media_type=mime_type,
+        headers={"X-Cache": "MISS", "X-Speed-Applied": cloned_speed_applied},
+    )

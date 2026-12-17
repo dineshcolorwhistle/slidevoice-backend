@@ -25,6 +25,7 @@ def build_script_cache_key(payload: dict[str, Any], vision_model: str) -> str:
     canonical = {
         "v": 1,
         "model": vision_model,
+        "mode": payload.get("mode") or "",
         "pageType": payload.get("pageType"),
         "title": payload.get("title"),
         "slideId": payload.get("slideId"),
@@ -42,7 +43,13 @@ def build_script_cache_key(payload: dict[str, Any], vision_model: str) -> str:
     return sha256_text(json.dumps(canonical, sort_keys=True, ensure_ascii=False))
 
 
-def build_audio_cache_key(text: str, voice_id: str, model: str, provider: str) -> str:
+def build_audio_cache_key(
+    text: str,
+    voice_id: str,
+    model: str,
+    provider: str,
+    speed: float = 1.0,
+) -> str:
     """Create a deterministic SHA-256 key for synthesized speech audio."""
     canonical = {
         "v": 1,
@@ -50,6 +57,7 @@ def build_audio_cache_key(text: str, voice_id: str, model: str, provider: str) -
         "voiceId": voice_id,
         "model": model,
         "provider": provider,
+        "speed": round(float(speed), 2),
     }
     return sha256_text(json.dumps(canonical, sort_keys=True, ensure_ascii=False))
 

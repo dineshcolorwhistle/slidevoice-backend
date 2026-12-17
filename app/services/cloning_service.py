@@ -117,7 +117,7 @@ class CloningService:
             )
 
         if provider == "fish_audio":
-            return await self._speak_fish_audio(text=text, reference_id=str(remote_id))
+            return await self._speak_fish_audio(text=text, reference_id=str(remote_id), speed=speed)
 
         if provider == "fal_ai":
             return await self._speak_fal_ai(
@@ -266,11 +266,18 @@ class CloningService:
             raise CloningError("Fish Audio response missing model ID.")
         return str(voice_id), "fish_audio"
 
-    async def _speak_fish_audio(self, *, text: str, reference_id: str) -> tuple[bytes, str]:
+    async def _speak_fish_audio(
+        self,
+        *,
+        text: str,
+        reference_id: str,
+        speed: float = 1.0,
+    ) -> tuple[bytes, str]:
         key = self.settings.fish_audio_api_key.strip()
         if not key:
             raise CloningError("FISH_AUDIO_API_KEY is not configured.", status_code=503)
 
+        clamped_speed = round(max(0.5, min(2.0, float(speed))), 2)
         async with httpx.AsyncClient(timeout=90.0) as http:
             res = await http.post(
                 "https://api.fish.audio/v1/tts",
@@ -283,6 +290,7 @@ class CloningService:
                     "text": text,
                     "reference_id": reference_id,
                     "format": "mp3",
+                    "prosody": {"speed": clamped_speed},
                 },
             )
         if res.status_code >= 400:
