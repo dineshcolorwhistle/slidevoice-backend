@@ -8,6 +8,7 @@ import logging
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from app.config import Settings, get_settings
 from app.services.supabase_client import SupabaseService, get_supabase_service
@@ -201,11 +202,16 @@ class CacheService:
 
         bin_path = self.audio_dir / f"{cache_key}.bin"
         meta_path = self.audio_dir / f"{cache_key}.json"
-        bin_path.write_bytes(audio_bytes)
-        meta_path.write_text(
+        suffix = uuid4().hex[:8]
+        tmp_bin = self.audio_dir / f"{cache_key}.{suffix}.bin.tmp"
+        tmp_meta = self.audio_dir / f"{cache_key}.{suffix}.json.tmp"
+        tmp_bin.write_bytes(audio_bytes)
+        tmp_bin.replace(bin_path)
+        tmp_meta.write_text(
             json.dumps({"mime_type": mime_type, "provider": provider}),
             encoding="utf-8",
         )
+        tmp_meta.replace(meta_path)
 
 
 @lru_cache(maxsize=1)

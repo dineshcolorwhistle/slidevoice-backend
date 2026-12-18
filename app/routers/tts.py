@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 
 from app.config import Settings, get_settings
@@ -19,6 +21,7 @@ from app.services.openai_service import (
 from app.services.storage_service import StorageBackend, get_storage_backend
 
 router = APIRouter(prefix="/api/tts", tags=["tts"])
+logger = logging.getLogger(__name__)
 
 
 @router.post("/speak")
@@ -75,6 +78,7 @@ async def speak_text(
                 speed=payload.speed,
             )
         except Exception as exc:
+            logger.exception("Kokoro TTS error for voice=%s", voice_id)
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail=f"Kokoro TTS error: {exc}",
@@ -136,6 +140,7 @@ async def speak_text(
                 speed=payload.speed,
             )
         except Exception as exc:
+            logger.exception("OpenAI TTS failed for voice=%s", openai_voice)
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=f"OpenAI audio synthesis failed: {exc}",
@@ -210,6 +215,7 @@ async def speak_text(
             speed=payload.speed,
         )
     except CloningError as exc:
+        logger.warning("Cloned TTS failed (%s, voice=%s): %s", exc.status_code, voice_id, exc)
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
     cache.set_audio(cache_key, audio_bytes, mime_type, provider=provider_name)

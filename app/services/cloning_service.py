@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import logging
 import wave
 from functools import lru_cache
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import httpx
 
 from app.config import Settings, get_settings
 
 logger = logging.getLogger(__name__)
+
+_FISH_MAX_CONCURRENCY = 2
+_FISH_MAX_ATTEMPTS = 3
+_FISH_RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
 
 
 def inspect_wav_duration(audio_bytes: bytes) -> float | None:
@@ -44,6 +50,17 @@ class CloningService:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self._fish_semaphores: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+            WeakKeyDictionary()
+        )
+
+    def _get_fish_semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        sem = self._fish_semaphores.get(loop)
+        if sem is None:
+            sem = asyncio.Semaphore(_FISH_MAX_CONCURRENCY)
+            self._fish_semaphores[loop] = sem
+        return sem
 
     async def register_voice(
         self,
@@ -295,27 +312,91 @@ class CloningService:
         clamped_speed = round(max(0.5, min(2.0, float(speed))), 2)
         clamped_temp = round(max(0.0, min(1.0, float(self.settings.fish_audio_temperature))), 2)
         clamped_top_p = round(max(0.0, min(1.0, float(self.settings.fish_audio_top_p))), 2)
-        async with httpx.AsyncClient(timeout=90.0) as http:
-            res = await http.post(
-                "https://api.fish.audio/v1/tts",
-                headers={
-                    "Authorization": f"Bearer {key}",
-                    "Content-Type": "application/json",
-                    "model": self.settings.fish_audio_model,
-                },
-                json={
-                    "text": text,
-                    "reference_id": reference_id,
-                    "format": "mp3",
-                    "normalize": self.settings.fish_audio_normalize,
-                    "temperature": clamped_temp,
-                    "top_p": clamped_top_p,
-                    "prosody": {"speed": clamped_speed},
-                },
+        payload = {
+            "text": text,
+            "reference_id": reference_id,
+            "format": "mp3",
+            "normalize": self.settings.fish_audio_normalize,
+            "temperature": clamped_temp,
+            "top_p": clamped_top_p,
+            "prosody": {"speed": clamped_speed},
+        }
+        headers = {
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "model": self.settings.fish_audio_model,
+        }
+
+        sem = self._get_fish_semaphore()
+        last_status = 502
+        last_detail = ""
+        for attempt in range(1, _FISH_MAX_ATTEMPTS + 1):
+            try:
+                async with sem:
+                    async with httpx.AsyncClient(timeout=90.0) as http:
+                        res = await http.post(
+                            "https://api.fish.audio/v1/tts",
+                            headers=headers,
+                            json=payload,
+                        )
+            except httpx.TimeoutException as exc:
+                last_status = 504
+                last_detail = f"Fish Audio TTS timed out ({exc})."
+                logger.warning(
+                    "Fish Audio TTS timeout (attempt %d/%d): %s",
+                    attempt,
+                    _FISH_MAX_ATTEMPTS,
+                    exc,
+                )
+                if attempt < _FISH_MAX_ATTEMPTS:
+                    await asyncio.sleep(0.8 * attempt)
+                    continue
+                raise CloningError(last_detail, status_code=504) from exc
+            except httpx.HTTPError as exc:
+                last_status = 502
+                last_detail = f"Fish Audio TTS network error ({exc})."
+                logger.warning(
+                    "Fish Audio TTS network error (attempt %d/%d): %s",
+                    attempt,
+                    _FISH_MAX_ATTEMPTS,
+                    exc,
+                )
+                if attempt < _FISH_MAX_ATTEMPTS:
+                    await asyncio.sleep(0.8 * attempt)
+                    continue
+                raise CloningError(last_detail, status_code=502) from exc
+
+            if res.status_code < 400:
+                return res.content, "audio/mpeg"
+
+            last_status = res.status_code
+            last_detail = res.text
+            if res.status_code in _FISH_RETRYABLE_STATUSES and attempt < _FISH_MAX_ATTEMPTS:
+                res_headers = getattr(res, "headers", None) or {}
+                retry_after_raw = res_headers.get("retry-after", "")
+                try:
+                    delay = min(5.0, max(0.5, float(retry_after_raw)))
+                except (TypeError, ValueError):
+                    delay = 1.0 * attempt
+                logger.warning(
+                    "Fish Audio TTS returned %d (attempt %d/%d), retrying in %.1fs: %s",
+                    res.status_code,
+                    attempt,
+                    _FISH_MAX_ATTEMPTS,
+                    delay,
+                    res.text[:200],
+                )
+                await asyncio.sleep(delay)
+                continue
+
+            logger.error("Fish Audio TTS failed (%d): %s", res.status_code, res.text[:400])
+            out_status = 429 if res.status_code == 429 else (402 if res.status_code == 402 else 502)
+            raise CloningError(
+                f"Fish Audio TTS error ({res.status_code}): {res.text}",
+                status_code=out_status,
             )
-        if res.status_code >= 400:
-            raise CloningError(f"Fish Audio TTS error ({res.status_code}): {res.text}")
-        return res.content, "audio/mpeg"
+
+        raise CloningError(f"Fish Audio TTS error ({last_status}): {last_detail}", status_code=502)
 
     # --- Provider: fal.ai (Qwen3-TTS / F5-TTS) ---
     async def _register_fal_ai(self, *, local_voice_id: str, audio_bytes: bytes) -> tuple[str, str]:

@@ -411,3 +411,131 @@ def test_fish_audio_adapter_payloads(monkeypatch, tmp_path: Path) -> None:
         )
     )
     assert "texts" not in captured[2]["data"]
+
+
+def test_fish_audio_retries_on_429_and_limits_concurrency(monkeypatch, tmp_path: Path) -> None:
+    import asyncio
+    from app.config import Settings
+    from app.services.cloning_service import CloningService
+
+    active = 0
+    max_active = 0
+    calls = 0
+
+    class FakeResponse:
+        def __init__(self, status_code: int, content: bytes = b"", text: str = "", headers=None) -> None:
+            self.status_code = status_code
+            self.content = content
+            self.text = text
+            self.headers = headers or {}
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, **kwargs):
+            nonlocal active, max_active, calls
+            active += 1
+            max_active = max(max_active, active)
+            try:
+                await asyncio.sleep(0)
+                calls += 1
+                if calls <= 2:
+                    return FakeResponse(429, text="rate limited", headers={"retry-after": "0.5"})
+                return FakeResponse(200, content=b"ID3-retried")
+            finally:
+                active -= 1
+
+    monkeypatch.setattr("app.services.cloning_service.httpx.AsyncClient", FakeAsyncClient)
+
+    async def fast_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("app.services.cloning_service.asyncio.sleep", fast_sleep)
+
+    settings = Settings(
+        local_data_dir=str(tmp_path),
+        cloning_provider="fish_audio",
+        fish_audio_api_key="fish-secret-key",
+        fish_audio_model="s3-pro-free",
+    )
+    svc = CloningService(settings)
+
+    async def run_burst():
+        return await asyncio.gather(
+            *[
+                svc.synthesize_speech(
+                    text=f"Sentence {idx}",
+                    voice_record={"id": "vc_local", "provider": "fish_audio", "remote_voice_id": "ref_1"},
+                    reference_audio_bytes=None,
+                )
+                for idx in range(4)
+            ]
+        )
+
+    results = asyncio.run(run_burst())
+    assert len(results) == 4
+    assert all(audio == b"ID3-retried" and mime == "audio/mpeg" for audio, mime in results)
+    assert max_active <= 2
+
+
+def test_fish_audio_timeout_returns_504_instead_of_500(monkeypatch, tmp_path: Path) -> None:
+    import httpx
+    from app.services.cloning_service import CloningService
+
+    class TimeoutAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, **kwargs):
+            raise httpx.ReadTimeout("upstream read timeout")
+
+    monkeypatch.setattr("app.services.cloning_service.httpx.AsyncClient", TimeoutAsyncClient)
+
+    async def fast_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("app.services.cloning_service.asyncio.sleep", fast_sleep)
+
+    app, settings, storage, _cache, _openai, _cloning = build_test_app(
+        tmp_path,
+        cloning_provider="fish_audio",
+        fish_audio_api_key="fish-secret-key",
+        fish_audio_model="s3-pro-free",
+    )
+    real_cloning = CloningService(settings)
+    from app.services.cloning_service import get_cloning_service
+
+    app.dependency_overrides[get_cloning_service] = lambda: real_cloning
+
+    storage.create_voice(
+        user_id="00000000-0000-0000-0000-000000000000",
+        voice_id="vc_timeout",
+        name="San1",
+        provider="fish_audio",
+        remote_voice_id="ref_timeout",
+        wav_bytes=make_wav_bytes(duration_sec=4.0),
+        duration_sec=4.0,
+        consent_confirmed=True,
+        consent_text="I consent.",
+    )
+
+    with TestClient(app) as client:
+        res = client.post(
+            "/api/tts/speak",
+            json={"text": "Long multi-line test sentence.", "voiceId": "vc_timeout", "speed": 1.0},
+        )
+    assert res.status_code == 504
+    assert "timed out" in res.json()["detail"].lower()

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.config import Settings, get_settings
@@ -17,6 +19,7 @@ from app.services.prompts import build_fallback_text_script
 from app.services.storage_service import StorageBackend, get_storage_backend
 
 router = APIRouter(prefix="/api/narrate", tags=["narrate"])
+logger = logging.getLogger(__name__)
 
 
 @router.post("/script", response_model=NarrateScriptResponse)
@@ -67,6 +70,7 @@ async def generate_narration_script(
     try:
         script = await openai_svc.generate_narration_script(payload)
     except Exception as exc:
+        logger.exception("Vision narration generation failed")
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"Vision narration generation failed: {exc}",
