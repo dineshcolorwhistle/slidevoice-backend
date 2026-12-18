@@ -54,6 +54,7 @@ class CloningService:
         consent_text: str,
         audio_bytes: bytes,
         filename: str,
+        reference_text: str = "",
     ) -> tuple[str | None, str]:
         """Register cloned voice with configured provider -> (remote_voice_id, provider_name)."""
         provider = self.settings.cloning_provider
@@ -72,7 +73,12 @@ class CloningService:
             )
 
         if provider == "fish_audio":
-            return await self._register_fish_audio(name=name, audio_bytes=audio_bytes, filename=filename)
+            return await self._register_fish_audio(
+                name=name,
+                audio_bytes=audio_bytes,
+                filename=filename,
+                reference_text=reference_text,
+            )
 
         if provider == "fal_ai":
             return await self._register_fal_ai(local_voice_id=local_voice_id, audio_bytes=audio_bytes)
@@ -240,22 +246,31 @@ class CloningService:
         name: str,
         audio_bytes: bytes,
         filename: str,
+        reference_text: str = "",
     ) -> tuple[str, str]:
         key = self.settings.fish_audio_api_key.strip()
         if not key:
             raise CloningError("FISH_AUDIO_API_KEY is not configured.", status_code=503)
 
+        form_data: dict[str, str] = {
+            "type": "tts",
+            "title": name,
+            "description": "SlideVoice user-trained voice",
+            "visibility": "private",
+            "train_mode": "fast",
+            "enhance_audio_quality": (
+                "true" if self.settings.fish_audio_enhance_audio_quality else "false"
+            ),
+        }
+        clean_ref_text = reference_text.strip()
+        if clean_ref_text:
+            form_data["texts"] = clean_ref_text
+
         async with httpx.AsyncClient(timeout=60.0) as http:
             res = await http.post(
                 "https://api.fish.audio/model",
                 headers={"Authorization": f"Bearer {key}"},
-                data={
-                    "type": "tts",
-                    "title": name,
-                    "description": "SlideVoice user-trained voice",
-                    "visibility": "private",
-                    "train_mode": "fast",
-                },
+                data=form_data,
                 files={"voices": (filename, audio_bytes, "audio/wav")},
             )
         if res.status_code >= 400:
@@ -278,6 +293,8 @@ class CloningService:
             raise CloningError("FISH_AUDIO_API_KEY is not configured.", status_code=503)
 
         clamped_speed = round(max(0.5, min(2.0, float(speed))), 2)
+        clamped_temp = round(max(0.0, min(1.0, float(self.settings.fish_audio_temperature))), 2)
+        clamped_top_p = round(max(0.0, min(1.0, float(self.settings.fish_audio_top_p))), 2)
         async with httpx.AsyncClient(timeout=90.0) as http:
             res = await http.post(
                 "https://api.fish.audio/v1/tts",
@@ -290,6 +307,9 @@ class CloningService:
                     "text": text,
                     "reference_id": reference_id,
                     "format": "mp3",
+                    "normalize": self.settings.fish_audio_normalize,
+                    "temperature": clamped_temp,
+                    "top_p": clamped_top_p,
                     "prosody": {"speed": clamped_speed},
                 },
             )

@@ -165,10 +165,17 @@ async def speak_text(
 
     provider_name = str(voice_record.get("provider") or settings.cloning_provider)
     cloned_speed_applied = "true" if provider_name == "fish_audio" else "false"
+    cache_model = provider_name
+    if provider_name == "fish_audio":
+        cache_model = (
+            f"{provider_name}:{settings.fish_audio_model}:"
+            f"{round(settings.fish_audio_temperature, 2)}:{round(settings.fish_audio_top_p, 2)}:"
+            f"{int(settings.fish_audio_normalize)}"
+        )
     cache_key = build_audio_cache_key(
         text,
         str(voice_record["id"]),
-        provider_name,
+        cache_model,
         "cloned",
         speed=payload.speed if cloned_speed_applied == "true" else 1.0,
     )

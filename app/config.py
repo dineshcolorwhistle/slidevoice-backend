@@ -64,6 +64,10 @@ class Settings(BaseSettings):
 
     fish_audio_api_key: str = ""
     fish_audio_model: str = "s2-pro"
+    fish_audio_enhance_audio_quality: bool = True
+    fish_audio_temperature: float = 0.5
+    fish_audio_top_p: float = 0.7
+    fish_audio_normalize: bool = True
 
     fal_key: str = ""
     fal_clone_model: str = "fal-ai/qwen-3-tts/clone-voice"

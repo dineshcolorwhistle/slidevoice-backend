@@ -73,6 +73,8 @@ async def clone_voice(
     name: str = Form(..., min_length=1, max_length=80),
     consentConfirmed: str = Form(...),
     consentText: str = Form(..., min_length=5, max_length=2000),
+    sampleText: str = Form("", max_length=5000),
+    referenceText: str = Form("", max_length=5000),
     audio: UploadFile = File(...),
     user: AuthenticatedUser = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
@@ -141,6 +143,7 @@ async def clone_voice(
             consent_text=consentText.strip(),
             audio_bytes=audio_bytes,
             filename=filename,
+            reference_text=(sampleText or referenceText).strip(),
         )
     except CloningError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc

@@ -270,10 +270,19 @@ def test_fish_audio_health_status_and_speed_cache(tmp_path: Path) -> None:
 
         cloned = client.post(
             "/api/voices/clone",
-            data={"name": "Client Voice", "consentConfirmed": "true", "consentText": "I consent."},
+            data={
+                "name": "Client Voice",
+                "consentConfirmed": "true",
+                "consentText": "I consent.",
+                "sampleText": "Hello, this is a longer spoken sample.",
+            },
             files={"audio": ("client.wav", valid_wav, "audio/wav")},
         )
         assert cloned.status_code == 200
+        cloning_svc.register_voice.assert_awaited_once()
+        assert cloning_svc.register_voice.await_args.kwargs["reference_text"] == (
+            "Hello, this is a longer spoken sample."
+        )
         voice_id = cloned.json()["voiceId"]
         assert cloned.json()["provider"] == "fish_audio"
 
@@ -345,6 +354,10 @@ def test_fish_audio_adapter_payloads(monkeypatch, tmp_path: Path) -> None:
         cloning_provider="fish_audio",
         fish_audio_api_key="fish-secret-key",
         fish_audio_model="s2-pro",
+        fish_audio_enhance_audio_quality=False,
+        fish_audio_temperature=0.4,
+        fish_audio_top_p=0.65,
+        fish_audio_normalize=True,
     )
     svc = CloningService(settings)
     wav_bytes = make_wav_bytes(duration_sec=4.0)
@@ -357,12 +370,15 @@ def test_fish_audio_adapter_payloads(monkeypatch, tmp_path: Path) -> None:
             consent_text="I consent.",
             audio_bytes=wav_bytes,
             filename="client.wav",
+            reference_text="Exact spoken sample transcript.",
         )
     )
     assert remote_id == "fish_ref_999"
     assert provider == "fish_audio"
     assert captured[0]["url"] == "https://api.fish.audio/model"
     assert captured[0]["data"]["train_mode"] == "fast"
+    assert captured[0]["data"]["enhance_audio_quality"] == "false"
+    assert captured[0]["data"]["texts"] == "Exact spoken sample transcript."
     assert captured[0]["files"]["voices"][0] == "client.wav"
 
     audio_bytes, mime = asyncio.run(
@@ -378,4 +394,20 @@ def test_fish_audio_adapter_payloads(monkeypatch, tmp_path: Path) -> None:
     assert captured[1]["url"] == "https://api.fish.audio/v1/tts"
     assert captured[1]["headers"]["model"] == "s2-pro"
     assert captured[1]["json"]["reference_id"] == "fish_ref_999"
+    assert captured[1]["json"]["normalize"] is True
+    assert captured[1]["json"]["temperature"] == 0.4
+    assert captured[1]["json"]["top_p"] == 0.65
     assert captured[1]["json"]["prosody"] == {"speed": 1.25}
+
+    # Empty reference_text should omit the Fish Audio "texts" field
+    asyncio.run(
+        svc.register_voice(
+            local_voice_id="vc_local_2",
+            name="Client Voice 2",
+            consent_confirmed=True,
+            consent_text="I consent.",
+            audio_bytes=wav_bytes,
+            filename="client2.wav",
+        )
+    )
+    assert "texts" not in captured[2]["data"]
